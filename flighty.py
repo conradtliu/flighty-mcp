@@ -6,8 +6,9 @@ import re
 import sqlite3
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 DEFAULT_DB_PATH = os.path.expanduser(
     "~/Library/Containers/com.flightyapp.flighty/Data/Documents/MainFlightyDatabase.db"
@@ -527,7 +528,7 @@ def _lookup_airline(conn: sqlite3.Connection, iata: str) -> dict[str, Any]:
 
 def _lookup_airport(conn: sqlite3.Connection, code: str) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT id, iata, name FROM Airport WHERE UPPER(iata) = ? AND deleted IS NULL LIMIT 1",
+        "SELECT id, iata, name, timeZoneIdentifier FROM Airport WHERE UPPER(iata) = ? AND deleted IS NULL LIMIT 1",
         [code.upper()],
     ).fetchone()
     if not row:
@@ -563,28 +564,72 @@ def _get_owner_user_id(conn: sqlite3.Connection) -> str:
     return row[0]
 
 
-def _lookup_flight_route(flight_iata: str) -> dict[str, str] | None:
+def _airlabs_get(method: str, **params: str) -> Any:
+    query = "&".join(f"{k}={v}" for k, v in params.items())
+    url = f"https://airlabs.co/api/v9/{method}?{query}&api_key={AIRLABS_API_KEY}"
+    req = urllib.request.Request(url, headers={"User-Agent": "flighty-mcp/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def _lookup_flight_route(flight_iata: str, date: str | None = None) -> dict[str, str] | None:
     """Look up flight route info from AirLabs API.
 
-    Returns dict with dep_iata, arr_iata, dep_time, arr_time or None on failure.
+    Tries the live `flight` endpoint first (covers currently active flights),
+    then falls back to the `routes` endpoint, which returns the static
+    published schedule and works for any flight number regardless of whether
+    it's flying today. If `date` is given, prefers the schedule variant whose
+    `days` includes that date's weekday.
+
+    Returns dict with dep_iata, arr_iata, dep_time, arr_time (both "HH:MM" in
+    local time) or None on failure. If the flight is a codeshare, also
+    includes cs_airline_iata and cs_flight_number identifying the airline
+    that actually operates it.
     """
     if not AIRLABS_API_KEY:
         return None
+
     try:
-        url = f"https://airlabs.co/api/v9/flight?flight_iata={flight_iata}&api_key={AIRLABS_API_KEY}"
-        req = urllib.request.Request(url, headers={"User-Agent": "flighty-mcp/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read())
+        data = _airlabs_get("flight", flight_iata=flight_iata)
         r = data.get("response")
-        if r and r.get("dep_iata") and r.get("arr_iata"):
+        if r and r.get("dep_iata") and r.get("arr_iata") and r.get("dep_time") and r.get("arr_time"):
             return {
                 "dep_iata": r["dep_iata"],
                 "arr_iata": r["arr_iata"],
-                "dep_time": r.get("dep_time"),
-                "arr_time": r.get("arr_time"),
+                "dep_time": r["dep_time"].split(" ")[-1][:5],
+                "arr_time": r["arr_time"].split(" ")[-1][:5],
+                "cs_airline_iata": r.get("cs_airline_iata"),
+                "cs_flight_number": r.get("cs_flight_number"),
             }
     except Exception:
         pass
+
+    try:
+        data = _airlabs_get("routes", flight_iata=flight_iata)
+        routes = data.get("response") or []
+        if not routes:
+            return None
+        chosen = routes[0]
+        if date:
+            weekday = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][
+                datetime.fromisoformat(date).weekday()
+            ]
+            for r in routes:
+                if weekday in (r.get("days") or []):
+                    chosen = r
+                    break
+        if chosen.get("dep_iata") and chosen.get("arr_iata"):
+            return {
+                "dep_iata": chosen["dep_iata"],
+                "arr_iata": chosen["arr_iata"],
+                "dep_time": chosen.get("dep_time"),
+                "arr_time": chosen.get("arr_time"),
+                "cs_airline_iata": chosen.get("cs_airline_iata"),
+                "cs_flight_number": chosen.get("cs_flight_number"),
+            }
+    except Exception:
+        pass
+
     return None
 
 
@@ -616,24 +661,19 @@ def add_flight(
         A dictionary with the created flight details.
     """
     airline_iata, flight_number = _parse_flight_number(flight_code)
+    marketing_number = flight_number[len(airline_iata):]
 
     # If airports not provided, try AirLabs API lookup
+    route = None
     if not departure_airport or not arrival_airport:
-        route = _lookup_flight_route(flight_number)
+        route = _lookup_flight_route(flight_number, date)
         if route:
             departure_airport = departure_airport or route["dep_iata"]
             arrival_airport = arrival_airport or route["arr_iata"]
             if not departure_time and route.get("dep_time"):
-                # dep_time format: "2021-07-14 19:53"
-                try:
-                    departure_time = route["dep_time"].split(" ")[1][:5]
-                except (IndexError, TypeError):
-                    pass
+                departure_time = route["dep_time"]
             if not arrival_time and route.get("arr_time"):
-                try:
-                    arrival_time = route["arr_time"].split(" ")[1][:5]
-                except (IndexError, TypeError):
-                    pass
+                arrival_time = route["arr_time"]
         if not departure_airport or not arrival_airport:
             raise ValueError(
                 "Could not determine airports. Provide departure_airport and arrival_airport, "
@@ -642,22 +682,52 @@ def add_flight(
 
     conn = _get_db(readonly=False)
     try:
-        airline = _lookup_airline(conn, airline_iata)
+        marketing_airline = _lookup_airline(conn, airline_iata)
         dep_airport = _lookup_airport(conn, departure_airport)
         arr_airport = _lookup_airport(conn, arrival_airport)
         user_id = _get_owner_user_id(conn)
 
-        # Parse departure datetime
+        # Keep the marketing/booked flight (what the user typed) as the primary
+        # record so the UI shows the flight code on their ticket. The operating
+        # carrier, if different, is recorded in `codeshares` with operatesFlight
+        # true, matching how Flighty stores codeshares on officially-synced flights.
+        airline = marketing_airline
+        flight_number = marketing_number
+        codeshares: list[dict[str, Any]] | None = None
+        if route and route.get("cs_airline_iata") and route.get("cs_flight_number"):
+            try:
+                operating_airline = _lookup_airline(conn, route["cs_airline_iata"])
+                codeshares = [
+                    {
+                        "airlineId": operating_airline["id"],
+                        "flightNumber": route["cs_flight_number"],
+                        "operatesFlight": True,
+                    },
+                    {
+                        "airlineId": marketing_airline["id"],
+                        "flightNumber": marketing_number,
+                        "operatesFlight": False,
+                    },
+                ]
+            except ValueError:
+                pass  # operating airline not in local reference table; omit codeshares
+
+        codeshares_blob = json.dumps(codeshares).encode() if codeshares else None
+
+        # Parse departure datetime in the departure airport's local timezone
+        dep_tz = ZoneInfo(dep_airport["timeZoneIdentifier"])
         dep_time = departure_time or "00:00"
-        dep_dt = datetime.fromisoformat(f"{date}T{dep_time}:00")
+        dep_dt = datetime.fromisoformat(f"{date}T{dep_time}:00").replace(tzinfo=dep_tz)
         dep_ts = int(dep_dt.timestamp())
 
-        # Parse or estimate arrival datetime
+        # Parse or estimate arrival datetime in the arrival airport's local timezone
         if arrival_time:
-            arr_dt = datetime.fromisoformat(f"{date}T{arrival_time}:00")
-            # If arrival is before departure, assume next day
-            if arr_dt <= dep_dt:
-                from datetime import timedelta
+            arr_tz = ZoneInfo(arr_airport["timeZoneIdentifier"])
+            arr_dt = datetime.fromisoformat(f"{date}T{arrival_time}:00").replace(tzinfo=arr_tz)
+            # If arrival is before departure (in absolute time), roll forward a day
+            # at a time. Needed for long-haul flights where the timezone gap between
+            # departure and arrival airports exceeds 24h of local-clock difference.
+            while arr_dt <= dep_dt:
                 arr_dt += timedelta(days=1)
             arr_ts = int(arr_dt.timestamp())
         else:
@@ -671,15 +741,15 @@ def add_flight(
             """
             INSERT INTO Flight (
                 id, number, departureAirportId, scheduledArrivalAirportId,
-                actualArrivalAirportId, airlineId, isCancelled, hasOfficialData,
+                actualArrivalAirportId, airlineId, codeshares, isCancelled, hasOfficialData,
                 distance, lastKnownDepartureDate, lastKnownArrivalDate,
                 departureScheduleGateOriginal, arrivalScheduleGateOriginal,
                 created, lastUpdated
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, '0', 0, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, '0', 0, ?, ?, ?, ?, ?, ?)
             """,
             [
                 flight_id, flight_number, dep_airport["id"], arr_airport["id"],
-                arr_airport["id"], airline["id"],
+                arr_airport["id"], airline["id"], codeshares_blob,
                 dep_ts, arr_ts, dep_ts, arr_ts,
                 now_ts, now_ts,
             ],
@@ -710,10 +780,10 @@ def add_flight(
 
         conn.commit()
 
-        return {
+        result = {
             "flight_id": flight_id,
-            "flight_number": flight_number,
-            "airline": airline["name"],
+            "flight_number": f"{marketing_airline['iata']}{marketing_number}",
+            "airline": marketing_airline["name"],
             "departure_airport": dep_airport["iata"],
             "arrival_airport": arr_airport["iata"],
             "departure_time": _ts_to_iso(dep_ts),
@@ -723,6 +793,9 @@ def add_flight(
             "booking_reference": booking_reference,
             "status": "created",
         }
+        if codeshares:
+            result["operated_by"] = f"{operating_airline['name']} ({operating_airline['iata']}{route['cs_flight_number']})"
+        return result
     finally:
         conn.close()
 
